@@ -1,0 +1,43 @@
+# Secrets & environment
+.env
+.env.*
+*.env
+secrets.*
+credentials.*
+config/config.local.*
+application-local.*
+
+# Python venvs
+**/.venv/
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+**/.pytest_cache/
+**/.coverage
+**/htmlcov/
+
+# Java
+target/
+*.class
+*.jar
+.gradle/
+
+# Logs
+logs/
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Spark
+derby.log
+metastore_db/
+spark-warehouse/
+
+# Feast registry
+feast_repo/registry.db
+feast_repo/online_store.db
+
+# Test artifacts
+.pytest_cache/

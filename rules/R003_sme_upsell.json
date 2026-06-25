@@ -1,0 +1,29 @@
+{
+  "nodes": [
+    {"id": "in", "name": "Input", "type": "inputNode", "position": {"x": 0, "y": 0}},
+    {
+      "id": "dt",
+      "name": "R003_SMEUpsell",
+      "type": "decisionTableNode",
+      "position": {"x": 200, "y": 0},
+      "content": {
+        "hitPolicy": "first",
+        "inputs": [
+          {"id": "i1", "name": "distinct_credit_customers_24h", "field": "distinct_credit_customers_24h", "type": "numeric"}
+        ],
+        "outputs": [
+          {"id": "o1", "name": "offer_code", "field": "offer_code", "type": "text"},
+          {"id": "o2", "name": "rule_id", "field": "rule_id", "type": "text"}
+        ],
+        "rules": [
+          {"_id": "r1", "i1": ">= 10", "o1": "\"SME_PAYROLL\"", "o2": "\"R003\""}
+        ]
+      }
+    },
+    {"id": "out", "name": "Output", "type": "outputNode", "position": {"x": 400, "y": 0}}
+  ],
+  "edges": [
+    {"id": "e1", "sourceId": "in", "targetId": "dt", "type": "edge"},
+    {"id": "e2", "sourceId": "dt", "targetId": "out", "type": "edge"}
+  ]
+}

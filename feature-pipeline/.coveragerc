@@ -1,0 +1,5 @@
+[run]
+omit =
+    */pipeline.py
+    */run.py
+    */tests/*

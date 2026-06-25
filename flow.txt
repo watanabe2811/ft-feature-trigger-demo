@@ -1,0 +1,7 @@
+Thưc hiện theo flow sau:
+Step 1:Đọc file request.txt để sinh file requirements.md
+Step 2: Từ file requirements.md sinh file TODO.md bao gồm các tasks cần thưc hiện
+Step 3: Thực hiện các tasks trong TODO.md và sinh test tương ứng. Yêu cầu đảm bảo phải có converage >= 95%
+Chú ý:
+- CHạy python bắt buộc phải dùng venv
+- Khi chuyển sang step tiếp theo yêu cầu phải nhận được confirm từ tôi

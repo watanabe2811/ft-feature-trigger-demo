@@ -1,0 +1,30 @@
+{
+  "nodes": [
+    {"id": "in", "name": "Input", "type": "inputNode", "position": {"x": 0, "y": 0}},
+    {
+      "id": "dt",
+      "name": "R002_FXRemittance",
+      "type": "decisionTableNode",
+      "position": {"x": 200, "y": 0},
+      "content": {
+        "hitPolicy": "first",
+        "inputs": [
+          {"id": "i1", "name": "is_high_value", "field": "is_high_value", "type": "boolean"},
+          {"id": "i2", "name": "ccy", "field": "ccy", "type": "text"}
+        ],
+        "outputs": [
+          {"id": "o1", "name": "offer_code", "field": "offer_code", "type": "text"},
+          {"id": "o2", "name": "rule_id", "field": "rule_id", "type": "text"}
+        ],
+        "rules": [
+          {"_id": "r1", "i1": "true", "i2": "\"USD\"", "o1": "\"FX_REMITTANCE\"", "o2": "\"R002\""}
+        ]
+      }
+    },
+    {"id": "out", "name": "Output", "type": "outputNode", "position": {"x": 400, "y": 0}}
+  ],
+  "edges": [
+    {"id": "e1", "sourceId": "in", "targetId": "dt", "type": "edge"},
+    {"id": "e2", "sourceId": "dt", "targetId": "out", "type": "edge"}
+  ]
+}
