@@ -59,8 +59,12 @@ def generate_event(
     currencies: list[str],
     currency_weights: list[float],
 ) -> FTEvent:
-    debit_customer = rng.choice(customer_pool)
-    credit_customer = rng.choice([c for c in customer_pool if c != debit_customer])
+    debit_idx = rng.randrange(len(customer_pool))
+    debit_customer = customer_pool[debit_idx]
+    credit_idx = rng.randrange(len(customer_pool) - 1)
+    if credit_idx >= debit_idx:
+        credit_idx += 1
+    credit_customer = customer_pool[credit_idx]
     ccy = rng.choices(currencies, weights=currency_weights, k=1)[0]
     lo, hi = _AMOUNT_RANGES[ccy]
     raw_amount = Decimal(str(round(rng.uniform(lo, hi), 2)))

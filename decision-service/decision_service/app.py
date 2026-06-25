@@ -4,6 +4,7 @@ import threading
 from contextlib import asynccontextmanager
 from typing import Any
 
+from confluent_kafka import Producer
 from fastapi import FastAPI, HTTPException
 
 from decision_service.config import DecisionServiceConfig
@@ -13,7 +14,7 @@ from decision_service.db import (
     load_active_rules,
     start_rule_reload_thread,
 )
-from decision_service.engine import evaluate, load_decision
+from decision_service.engine import evaluate, get_or_compile, load_decision
 from decision_service.kafka_consumer import start_consumer_thread
 from decision_service.kafka_producer import make_producer, produce_audit, produce_decision
 from decision_service.metrics import get_metrics, increment
@@ -25,6 +26,7 @@ _config = DecisionServiceConfig()
 _rules: dict[str, dict] = {}
 _rules_lock = threading.Lock()
 _stop_event = threading.Event()
+_producer: Producer | None = None
 
 
 def _on_rules_reload(new_rules: dict[str, dict]) -> None:
@@ -39,16 +41,14 @@ def _process_feature_message(payload: dict) -> None:
     with _rules_lock:
         current_rules = dict(_rules)
 
-    producer = make_producer(_config.kafka_bootstrap_servers)
-
     for rule_set, rule_data in current_rules.items():
         jdm_version = rule_data["version"]
-        decision_obj = load_decision(rule_data["jdm_json"])
+        decision_obj = get_or_compile(rule_set, jdm_version, rule_data["jdm_json"])
         result = evaluate(decision_obj, payload)
 
         if result.matched:
             produce_decision(
-                producer,
+                _producer,
                 _config.kafka_topic_decision,
                 entity_id,
                 result.rule_id or rule_set,
@@ -59,7 +59,7 @@ def _process_feature_message(payload: dict) -> None:
             logger.info("Rule %s fired for %s → %s", rule_set, entity_id, result.offer_code)
 
         produce_audit(
-            producer,
+            _producer,
             _config.kafka_topic_audit,
             entity_id,
             result.matched,
@@ -68,12 +68,15 @@ def _process_feature_message(payload: dict) -> None:
             jdm_version,
         )
 
-    producer.flush()
+    _producer.poll(0)
     increment("messages_processed")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global _producer
+    _producer = make_producer(_config.kafka_bootstrap_servers)
+
     conn = get_connection(_config)
     initial_rules = load_active_rules(conn)
     conn.close()
@@ -86,6 +89,8 @@ async def lifespan(app: FastAPI):
     yield
 
     _stop_event.set()
+    if _producer:
+        _producer.flush()
     logger.info("Decision service shutting down")
 
 
@@ -101,7 +106,7 @@ def evaluate_sync(feature_vector: FeatureVector) -> dict:
         current_rules = dict(_rules)
 
     for rule_set, rule_data in current_rules.items():
-        decision_obj = load_decision(rule_data["jdm_json"])
+        decision_obj = get_or_compile(rule_set, rule_data["version"], rule_data["jdm_json"])
         result = evaluate(decision_obj, payload)
         results.append({
             "rule_set": rule_set,

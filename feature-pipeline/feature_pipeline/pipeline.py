@@ -7,10 +7,10 @@ from pyspark.sql import functions as F
 
 from feature_pipeline.config import PipelineConfig
 from feature_pipeline.enrichment import enrich_with_segment, load_segment_ref
-from feature_pipeline.schema import FT_EVENT_SCHEMA
+from feature_pipeline.schema import FT_EVENT_SCHEMA, FEATURE_OUTPUT_SCHEMA
 from feature_pipeline.sinks import push_to_feast, write_to_kafka, write_to_offline
 from feature_pipeline.stateless_features import compute_stateless
-from feature_pipeline.windowed_agg import fetch_windows, update_windows
+from feature_pipeline.windowed_agg import fetch_windows_batch, update_windows
 
 logger = logging.getLogger(__name__)
 
@@ -49,28 +49,28 @@ def make_foreach_batch_fn(config: PipelineConfig, segment_df: DataFrame):
     feast_store = _try_get_feast_store()
 
     def process_batch(batch_df: DataFrame, batch_id: int) -> None:
-        if batch_df.rdd.isEmpty():
+        enriched = enrich_with_segment(compute_stateless(batch_df), segment_df)
+        rows = enriched.collect()
+        if not rows:
             return
 
-        logger.info("Processing batch %d", batch_id)
+        logger.info("Processing batch %d (%d rows)", batch_id, len(rows))
 
-        enriched = enrich_with_segment(compute_stateless(batch_df), segment_df)
+        row_dicts = [row.asDict() for row in rows]
+        update_windows(row_dicts, redis_client)
 
-        rows = enriched.collect()
-        update_windows(
-            [row.asDict() for row in rows],
-            redis_client,
-        )
+        # Batch-fetch windowed aggregates for all unique customers in one pipeline call
+        unique_customers = list({r["debit_customer"] for r in row_dicts})
+        agg_by_customer = fetch_windows_batch(unique_customers, redis_client)
 
         window_data: list[dict] = []
-        for row in rows:
-            agg = fetch_windows(row["debit_customer"], redis_client)
-            record = row.asDict()
-            record.update(agg)
-            window_data.append(record)
+        for record in row_dicts:
+            entry = dict(record)
+            entry.update(agg_by_customer[record["debit_customer"]])
+            window_data.append(entry)
 
         spark = batch_df.sparkSession
-        feature_df = spark.createDataFrame(window_data)
+        feature_df = spark.createDataFrame(window_data, schema=FEATURE_OUTPUT_SCHEMA)
 
         write_to_kafka(feature_df, kafka_producer, config.kafka_topic_features)
 

@@ -7,18 +7,19 @@ from unittest.mock import MagicMock, patch, call
 import pytest
 from pyspark.sql import SparkSession
 from pyspark.sql.types import (
-    BooleanType, DecimalType, IntegerType, LongType,
+    BooleanType, DecimalType, DoubleType, IntegerType, LongType,
     StringType, StructField, StructType, TimestampType,
 )
 
 from feature_pipeline.enrichment import enrich_with_segment, load_segment_ref, SEGMENT_SCHEMA
-from feature_pipeline.schema import FT_EVENT_SCHEMA
+from feature_pipeline.schema import FT_EVENT_SCHEMA, FEATURE_OUTPUT_SCHEMA
 from feature_pipeline.sinks import (
     _serialize, write_to_kafka, write_to_offline, push_to_feast, FEATURE_COLUMNS,
 )
 from feature_pipeline.stateless_features import compute_stateless, _HIGH_VALUE_THRESHOLD, _VND_RATES
 from feature_pipeline.windowed_agg import (
-    fetch_windows, update_windows, _sum_from_entries, _avg_from_entries, _epoch_ms,
+    fetch_windows, fetch_windows_batch, update_windows,
+    _sum_from_entries, _avg_from_entries, _epoch_ms,
 )
 from feature_pipeline.config import PipelineConfig
 
@@ -40,6 +41,22 @@ class TestSchema:
     def test_f3_time_is_timestamp(self):
         f3_field = next(f for f in FT_EVENT_SCHEMA.fields if f.name == "f3_time")
         assert isinstance(f3_field.dataType, TimestampType)
+
+    def test_feature_output_schema_has_windowed_fields(self):
+        names = {f.name for f in FEATURE_OUTPUT_SCHEMA.fields}
+        for field in ("txn_count_1h", "txn_count_24h", "sum_amount_24h", "avg_amount_7d", "distinct_credit_customers_24h"):
+            assert field in names
+
+    def test_feature_output_schema_counts_are_long(self):
+        by_name = {f.name: f.dataType for f in FEATURE_OUTPUT_SCHEMA.fields}
+        assert isinstance(by_name["txn_count_1h"], LongType)
+        assert isinstance(by_name["txn_count_24h"], LongType)
+        assert isinstance(by_name["distinct_credit_customers_24h"], LongType)
+
+    def test_feature_output_schema_sums_are_double(self):
+        by_name = {f.name: f.dataType for f in FEATURE_OUTPUT_SCHEMA.fields}
+        assert isinstance(by_name["sum_amount_24h"], DoubleType)
+        assert isinstance(by_name["avg_amount_7d"], DoubleType)
 
 
 # ── stateless features ────────────────────────────────────────────────────────
@@ -131,6 +148,60 @@ class TestStatelessFeatures:
 
 # ── windowed aggregation ──────────────────────────────────────────────────────
 
+class MockRedisPipeline:
+    def __init__(self, store: "MockRedis"):
+        self._store = store
+        self._cmds: list[tuple] = []
+
+    def zadd(self, name, mapping):
+        self._cmds.append(("zadd", name, mapping))
+        return self
+
+    def zcount(self, name, min_val, max_val):
+        self._cmds.append(("zcount", name, min_val, max_val))
+        return self
+
+    def zrangebyscore(self, name, min_val, max_val):
+        self._cmds.append(("zrangebyscore", name, min_val, max_val))
+        return self
+
+    def zremrangebyscore(self, name, min_val, max_val):
+        self._cmds.append(("zremrangebyscore", name, min_val, max_val))
+        return self
+
+    def pfadd(self, name, *values):
+        self._cmds.append(("pfadd", name, values))
+        return self
+
+    def pfcount(self, *names):
+        self._cmds.append(("pfcount", names))
+        return self
+
+    def expire(self, name, seconds):
+        self._cmds.append(("expire", name, seconds))
+        return self
+
+    def execute(self):
+        results = []
+        for cmd in self._cmds:
+            op = cmd[0]
+            if op == "zadd":
+                results.append(self._store.zadd(cmd[1], cmd[2]))
+            elif op == "zcount":
+                results.append(self._store.zcount(cmd[1], cmd[2], cmd[3]))
+            elif op == "zrangebyscore":
+                results.append(self._store.zrangebyscore(cmd[1], cmd[2], cmd[3]))
+            elif op == "zremrangebyscore":
+                results.append(self._store.zremrangebyscore(cmd[1], cmd[2], cmd[3]))
+            elif op == "pfadd":
+                results.append(self._store.pfadd(cmd[1], *cmd[2]))
+            elif op == "pfcount":
+                results.append(self._store.pfcount(*cmd[1]))
+            elif op == "expire":
+                results.append(self._store.expire(cmd[1], cmd[2]))
+        return results
+
+
 class MockRedis:
     def __init__(self):
         self._zsets: dict[str, dict] = {}
@@ -153,6 +224,13 @@ class MockRedis:
                 result.append(member.encode() if isinstance(member, str) else member)
         return result
 
+    def zcount(self, name: str, min: float, max: float) -> int:
+        if name not in self._zsets:
+            return 0
+        lo = float("-inf") if min == "-inf" else float(min)
+        hi = float("+inf") if max == "+inf" else float(max)
+        return sum(1 for score in self._zsets[name].values() if lo <= score <= hi)
+
     def zremrangebyscore(self, name: str, min: float, max: float) -> None:
         if name not in self._zsets:
             return
@@ -168,13 +246,16 @@ class MockRedis:
         return int(len(self._hlls[name]) != before)
 
     def pfcount(self, *names: str) -> int:
-        total = set()
+        total: set = set()
         for name in names:
             total.update(self._hlls.get(name, set()))
         return len(total)
 
     def expire(self, name: str, seconds: int) -> None:
         self._expiry[name] = seconds
+
+    def pipeline(self, transaction: bool = True) -> MockRedisPipeline:
+        return MockRedisPipeline(self)
 
 
 class TestWindowedAgg:
@@ -248,6 +329,41 @@ class TestWindowedAgg:
         update_windows(rows, redis)
         assert len(redis._expiry) > 0
 
+    def test_expire_deduped_for_same_customer(self):
+        """expire and zremrangebyscore run only once per unique customer per batch."""
+        redis = MockRedis()
+        pipe = MagicMock(wraps=redis.pipeline())
+        redis.pipeline = MagicMock(return_value=pipe)
+        rows = [self._row("c001", "c002", 100.0, i) for i in range(5)]
+        update_windows(rows, redis)
+        expire_calls = [c for c in pipe.expire.call_args_list if "txn:c001:ts" in str(c)]
+        assert len(expire_calls) <= 1
+
+    def test_fetch_windows_batch_multiple_customers(self):
+        redis = MockRedis()
+        rows_c1 = [self._row("c001", "c002", 1000.0, 0) for _ in range(3)]
+        rows_c2 = [self._row("c002", "c001", 500.0, 0) for _ in range(7)]
+        update_windows(rows_c1 + rows_c2, redis)
+        agg = fetch_windows_batch(["c001", "c002"], redis)
+        assert agg["c001"]["txn_count_24h"] == 3
+        assert agg["c002"]["txn_count_24h"] == 7
+
+    def test_fetch_windows_batch_empty_list(self):
+        redis = MockRedis()
+        result = fetch_windows_batch([], redis)
+        assert result == {}
+
+    def test_fetch_windows_batch_deduplicates_hll_across_hours(self):
+        redis = MockRedis()
+        rows = [
+            self._row("c001", "credit_x", 100.0, 0),
+            self._row("c001", "credit_y", 100.0, 0),
+            self._row("c001", "credit_x", 100.0, 0),
+        ]
+        update_windows(rows, redis)
+        agg = fetch_windows_batch(["c001"], redis)
+        assert agg["c001"]["distinct_credit_customers_24h"] == 2
+
     def test_sum_from_entries_empty(self):
         assert _sum_from_entries([]) == 0.0
 
@@ -282,6 +398,22 @@ class TestWindowedAgg:
     def test_epoch_ms_from_numeric(self):
         result = _epoch_ms(1704067200000.0)
         assert result == 1704067200000.0
+
+    def test_update_windows_uses_pipeline(self):
+        """update_windows must call pipeline().execute() not individual commands."""
+        redis = MockRedis()
+        called_pipeline = []
+        original_pipeline = redis.pipeline
+
+        def tracking_pipeline(transaction=True):
+            p = original_pipeline(transaction=transaction)
+            called_pipeline.append(p)
+            return p
+
+        redis.pipeline = tracking_pipeline
+        rows = [self._row("c001", "c002", 100.0, 0)]
+        update_windows(rows, redis)
+        assert len(called_pipeline) == 1
 
 
 # ── enrichment ────────────────────────────────────────────────────────────────
@@ -335,6 +467,15 @@ class TestEnrichment:
         pq.write_table(pa.Table.from_pandas(df_pd), str(tmp_path / "seg.parquet"))
         df = load_segment_ref(spark, str(tmp_path / "seg.parquet"))
         assert set(df.columns) == {"customer_id", "segment"}
+
+    def test_load_segment_ref_caches_dataframe(self, spark: SparkSession, tmp_path):
+        import pandas as pd
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        df_pd = pd.DataFrame({"customer_id": ["c1"], "segment": ["MASS"]})
+        pq.write_table(pa.Table.from_pandas(df_pd), str(tmp_path / "seg.parquet"))
+        df = load_segment_ref(spark, str(tmp_path / "seg.parquet"))
+        assert df.storageLevel.useMemory or df.storageLevel.useDisk or df.is_cached
 
 
 # ── sinks ─────────────────────────────────────────────────────────────────────

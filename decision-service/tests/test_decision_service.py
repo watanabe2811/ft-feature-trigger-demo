@@ -27,8 +27,6 @@ SAMPLE_RULES = {
 # ── engine ────────────────────────────────────────────────────────────────────
 
 class TestEngine:
-    from decision_service.engine import load_decision, evaluate, EvalResult
-
     def test_r001_match(self):
         from decision_service.engine import load_decision, evaluate
         d = load_decision(R001_JDM)
@@ -70,6 +68,30 @@ class TestEngine:
         bad_decision.evaluate.side_effect = RuntimeError("engine crash")
         with pytest.raises(RuntimeError):
             evaluate(bad_decision, {})
+
+    def test_get_or_compile_returns_cached_on_same_version(self):
+        from decision_service.engine import get_or_compile, _decision_cache, _cache_lock
+        with _cache_lock:
+            _decision_cache.clear()
+        d1 = get_or_compile("R_TEST_CACHE", 1, R001_JDM)
+        d2 = get_or_compile("R_TEST_CACHE", 1, R001_JDM)
+        assert d1 is d2
+
+    def test_get_or_compile_recompiles_on_version_change(self):
+        from decision_service.engine import get_or_compile, _decision_cache, _cache_lock
+        with _cache_lock:
+            _decision_cache.clear()
+        d1 = get_or_compile("R_TEST_VER", 1, R001_JDM)
+        d2 = get_or_compile("R_TEST_VER", 2, R001_JDM)
+        assert d1 is not d2
+
+    def test_get_or_compile_decision_evaluates_correctly(self):
+        from decision_service.engine import get_or_compile, evaluate, _decision_cache, _cache_lock
+        with _cache_lock:
+            _decision_cache.clear()
+        d = get_or_compile("R_EVAL_TEST", 1, R001_JDM)
+        result = evaluate(d, {"txn_count_24h": 10, "sum_amount_24h": 800_000_000})
+        assert result.matched is True
 
 
 # ── metrics ───────────────────────────────────────────────────────────────────
@@ -297,7 +319,8 @@ def client():
 
     with patch("decision_service.app.get_connection", return_value=mock_conn), \
          patch("decision_service.app.start_rule_reload_thread"), \
-         patch("decision_service.app.start_consumer_thread"):
+         patch("decision_service.app.start_consumer_thread"), \
+         patch("decision_service.app.make_producer", return_value=MagicMock()):
         with TestClient(app, raise_server_exceptions=True) as c:
             yield c
 
@@ -403,14 +426,13 @@ class TestProcessFeatureMessage:
         from decision_service.metrics import reset
         app_module._rules.clear()
         app_module._rules.update(SAMPLE_RULES)
+        app_module._producer = MagicMock()
         reset()
 
     def test_process_fires_decision_on_r001_match(self):
         import decision_service.app as app_module
-        with patch("decision_service.app.make_producer") as mock_make_producer, \
-             patch("decision_service.app.produce_decision") as mock_pd, \
-             patch("decision_service.app.produce_audit") as mock_pa:
-            mock_make_producer.return_value = MagicMock()
+        with patch("decision_service.app.produce_decision") as mock_pd, \
+             patch("decision_service.app.produce_audit"):
             app_module._process_feature_message({
                 "debit_customer": "c001",
                 "txn_count_24h": 6,
@@ -422,10 +444,8 @@ class TestProcessFeatureMessage:
 
     def test_process_always_produces_audit(self):
         import decision_service.app as app_module
-        with patch("decision_service.app.make_producer") as mock_make_producer, \
-             patch("decision_service.app.produce_decision"), \
+        with patch("decision_service.app.produce_decision"), \
              patch("decision_service.app.produce_audit") as mock_pa:
-            mock_make_producer.return_value = MagicMock()
             app_module._process_feature_message({
                 "debit_customer": "c001",
                 "txn_count_24h": 1,
@@ -437,10 +457,8 @@ class TestProcessFeatureMessage:
         import decision_service.app as app_module
         from decision_service.metrics import get_metrics, reset
         reset()
-        with patch("decision_service.app.make_producer") as mock_make_producer, \
-             patch("decision_service.app.produce_decision"), \
+        with patch("decision_service.app.produce_decision"), \
              patch("decision_service.app.produce_audit"):
-            mock_make_producer.return_value = MagicMock()
             app_module._process_feature_message({"debit_customer": "c001"})
             assert get_metrics()["messages_processed"] == 1
 
@@ -448,10 +466,8 @@ class TestProcessFeatureMessage:
         import decision_service.app as app_module
         from decision_service.metrics import get_metrics, reset
         reset()
-        with patch("decision_service.app.make_producer") as mock_make_producer, \
-             patch("decision_service.app.produce_decision"), \
+        with patch("decision_service.app.produce_decision"), \
              patch("decision_service.app.produce_audit"):
-            mock_make_producer.return_value = MagicMock()
             app_module._process_feature_message({
                 "debit_customer": "c001",
                 "txn_count_24h": 10,
@@ -459,11 +475,30 @@ class TestProcessFeatureMessage:
             })
             assert get_metrics()["rules_fired"] >= 1
 
+    def test_process_reuses_module_producer(self):
+        """_process_feature_message must use module-level _producer, not create a new one."""
+        import decision_service.app as app_module
+        mock_producer = MagicMock()
+        app_module._producer = mock_producer
+        with patch("decision_service.app.produce_decision"), \
+             patch("decision_service.app.produce_audit"):
+            app_module._process_feature_message({"debit_customer": "c001"})
+        mock_producer.poll.assert_called()
+
     def test_on_rules_reload_updates_rules(self):
         import decision_service.app as app_module
         app_module._on_rules_reload({"R003": {"version": 2, "jdm_json": R003_JDM}})
         assert "R003" in app_module._rules
         assert "R001" not in app_module._rules
+
+    def test_producer_not_created_per_message(self):
+        """make_producer must NOT be called inside _process_feature_message."""
+        import decision_service.app as app_module
+        with patch("decision_service.app.make_producer") as mock_make, \
+             patch("decision_service.app.produce_decision"), \
+             patch("decision_service.app.produce_audit"):
+            app_module._process_feature_message({"debit_customer": "c001"})
+            mock_make.assert_not_called()
 
 
 # ── consumer extra coverage ───────────────────────────────────────────────────

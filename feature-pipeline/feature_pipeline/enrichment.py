@@ -14,6 +14,7 @@ SEGMENT_SCHEMA = StructType([
 def load_segment_ref(spark: SparkSession, minio_path: str) -> DataFrame:
     """Load the customer_segment reference parquet from MinIO as a broadcast-ready DataFrame."""
     df = spark.read.schema(SEGMENT_SCHEMA).parquet(minio_path)
+    df.cache()
     logger.info("Loaded segment reference from %s", minio_path)
     return df
 
